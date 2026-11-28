@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>İkinci Kamera</title>
+<style>
+  body{margin:0;min-height:100vh;background:#14233b;color:#fff;font-family:system-ui,sans-serif;text-align:center;padding:12px;box-sizing:border-box}
+  input,select,button{font-size:20px;padding:12px;margin:6px;border:0;border-radius:12px;max-width:90%}
+  input{width:9em;text-align:center}
+  button{background:#ffcc33;color:#111}
+  canvas{max-width:100%;max-height:55vh;border-radius:12px}
+  #state{font-size:22px;font-weight:bold}
+</style>
+</head>
+<body>
+<h2>İkinci Kamera</h2>
+<div id="setup">
+  <p>Bu telefonu qarşına, 1,5–2 metr aralıda elə qoy ki, bütün bədənin (başdan ayağa) görünsün.</p>
+  <input id="code" inputmode="numeric" maxlength="6" placeholder="Oyun kodu"><br>
+  <select id="cam"><option value="environment">Arxa kamera</option><option value="user">Ön kamera</option></select><br>
+  <select id="what"><option value="both">Ayaq və əl</option><option value="feet">Yalnız ayaq</option><option value="hands">Yalnız əl</option></select><br>
+  <select id="sense"><option value="0.75">Addım: çox həssas</option><option value="1" selected>Addım: normal</option><option value="1.4">Addım: az həssas</option></select><br>
+  <select id="model"><option value="lite">Tanıma: sürətli</option><option value="full">Tanıma: dəqiq (arxaya dönəndə daha yaxşı)</option></select><br>
+  <p>Addımın ən tez getməsi üçün "Yalnız ayaq" seç.</p>
+  <button id="start">Başla</button>
+</div>
+<p id="state"></p>
+<p id="link"></p>
+<canvas id="c" width="0" height="0"></canvas>
+<script>
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $ = id => document.getElementById(id);
+const canvas = $('c'), g = canvas.getContext('2d');
+const video = document.createElement('video');
+video.muted = true; video.playsInline = true;
+let pose = null, hands = null, conn = null, videoTime = -1, steps = 0, turn = 0, lastPose = null, lastHands = [], feetText = '';
+let signals = {}, armed = true, upSide = 0, changed = -10, lastT = 0, sense = 1;
+let steppedAt = -1e9, frames = 0, fpsAt = 0, fps = 0;
+
+// Hər qaldırılan ayaq bir addımdır: 'start' dayandıqdan sonrakı ilk addım, 'step' davamı.
+// Üzü, yanı və ya arxası kameraya olsa da işləsin deyə "sol/sağ" adlarına güvənmirik:
+// sadəcə iki ayağın (və dizin) hündürlük fərqinə baxırıq.
+function detectStep(p, t, vw, vh) {
+  const see = i => (p[i].visibility ?? 1) > 0.3 && p[i].y < 1.02;
+  const dist = (a, b) => Math.hypot((p[a].x - p[b].x) * vw, (p[a].y - p[b].y) * vh);
+  const pairs = [['ankle', 27, 28, 0.11], ['knee', 25, 26, 0.08]].filter(q => see(q[1]) && see(q[2]));
+  const dt = Math.max(0.01, Math.min(t - lastT, 0.25)); lastT = t;
+  for (const name of Object.keys(signals)) if (!pairs.some(q => q[0] === name)) delete signals[name];
+  if (!pairs.length) return null;
+  // Ölçü vahidi: ən uzun görünən bud, baldır və ya gövdə (qalxan ayaq qısa görünür)
+  const unit = Math.max(dist(23, 25), dist(24, 26), dist(25, 27), dist(26, 28), (dist(11, 23) + dist(12, 24)) * 0.35, 1);
+  let best = null;
+  for (const [name, i, j, size] of pairs) {
+    const [a, b] = p[i].x < p[j].x ? [i, j] : [j, i];
+    const d = (p[a].y - p[b].y) * vh / unit, gap = Math.abs(d), limit = size * sense;
+    const s = signals[name] || (signals[name] = { base: gap, last: 0 });
+    const lift = (gap - s.base) / limit, rising = (lift - s.last) / dt;
+    s.last = lift;
+    // Dayanıq fərqini öyrən (ayaq havada olanda demək olar dəyişmə)
+    s.base += (gap - s.base) * Math.min(1, dt * (gap < s.base ? 3 : lift > 1 ? 0.05 : 0.35));
+    if (!best || lift > best.lift) best = { lift, rising, side: Math.sign(d) };
+  }
+  // Ayaq sürətlə qalxırsa, tam qalxmasını gözləmirik
+  const up = best.lift > 1 || (best.lift > 0.65 && best.rising > 5);
+  if (best.lift < 0.45) armed = true;
+  // Ya ayaq yerə dəyib yenidən qalxıb, ya da dərhal o biri ayaq qalxıb
+  if (!up || t - changed < 0.22 || !(armed || (best.side !== upSide && t - changed > 0.35))) return false;
+  const kind = t - changed < 1.5 ? 'step' : 'start';
+  armed = false; upSide = best.side; changed = t;
+  return kind;
+}
+
+// Əl nöqtələrini oyuna göndəriləcək formaya sal
+function packHands(result, a) {
+  const labels = result.handedness || result.handednesses || [], r3 = v => Math.round(v * 1000) / 1000;
+  const list = result.landmarks.map((h, i) => ({
+    // Güzgülənməmiş kadrda MediaPipe sol əli "Right" adlandırır
+    r: labels[i][0].categoryName === 'Right' ? 'L' : 'R',
+    p: h.map(q => [r3(q.x), r3(q.y)]),
+    w: result.worldLandmarks[i].map(q => [r3(q.x), r3(q.y), r3(q.z)])
+  }));
+  // İki əl eyni ada düşübsə, kameradakı yerinə görə ayır (üzbəüz kamerada sağ əl solda görünür)
+  if (list.length === 2 && list[0].r === list[1].r) {
+    const [first, second] = list[0].p[9][0] < list[1].p[9][0] ? list : [list[1], list[0]];
+    first.r = 'R'; second.r = 'L';
+  }
+  return { t: 'hands', a: r3(a), hands: list };
+}
+
+// Bütün bədənin 3D nöqtələri
+function packPose(world, seen) {
+  const r3 = v => Math.round(v * 1000) / 1000;
+  return { t: 'pose', p: world.map((q, i) => [r3(q.x), r3(q.y), r3(q.z), r3(seen[i].visibility ?? 1)]) };
+}
+
+// Şəbəkə çatdırmırsa köhnə nöqtələr növbəyə yığılmasın, atılsın
+function send(message) {
+  if (conn && conn.open && !(conn.dataChannel && conn.dataChannel.bufferedAmount > 6000)) conn.send(message);
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if ((!pose && !hands) || video.readyState < 2 || video.currentTime === videoTime) return;
+  videoTime = video.currentTime;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (canvas.width !== vw) { canvas.width = vw; canvas.height = vh; }
+  g.drawImage(video, 0, 0);
+  // Ayaq daha vacibdir: əl hər 3-cü kadrda, yeriyəndə isə hər 6-cı kadrda yoxlanır
+  const time = performance.now(), every = time - steppedAt < 1500 ? 6 : 3;
+  const handsTurn = hands && (!pose || ++turn % every === 0);
+  if (handsTurn) {
+    const result = hands.detectForVideo(video, time);
+    lastHands = result.landmarks;
+    send(packHands(result, vw / vh));
+  } else {
+    const result = pose.detectForVideo(video, time);
+    lastPose = result.landmarks[0] || null;
+    const step = lastPose ? detectStep(lastPose, time / 1000, vw, vh) : null;
+    // Addım xəbəri hamıdan əvvəl göndərilir
+    if (step) { steps++; steppedAt = time; if (conn && conn.open) conn.send(step); }
+    if (lastPose) send(packPose(result.worldLandmarks[0], lastPose));
+    feetText = step === null ? 'Ayaqların görünmür' : 'Addım: ' + steps;
+  }
+  frames++;
+  if (time - fpsAt > 1000) { fps = Math.round(frames * 1000 / (time - fpsAt)); frames = 0; fpsAt = time; }
+  g.strokeStyle = g.fillStyle = '#7dff6b'; g.lineWidth = 5;
+  if (lastPose) for (const chain of [[23, 25, 27, 31], [24, 26, 28, 32], [23, 24], [15, 13, 11, 12, 14, 16], [11, 23], [12, 24]]) {
+    g.beginPath(); chain.forEach((i, k) => k ? g.lineTo(lastPose[i].x * vw, lastPose[i].y * vh) : g.moveTo(lastPose[i].x * vw, lastPose[i].y * vh)); g.stroke();
+  }
+  g.fillStyle = '#ffcc33';
+  for (const h of lastHands) for (const q of h) { g.beginPath(); g.arc(q.x * vw, q.y * vh, 4, 0, 6.283); g.fill(); }
+  $('state').textContent = [pose && feetText, hands && 'Görünən əl: ' + lastHands.length, 'Sürət: ' + fps + ' kadr/san'].filter(Boolean).join(' · ');
+}
+
+function loadScript(src) {
+  return new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = ok; s.onerror = fail; document.head.appendChild(s);
+  });
+}
+async function connect(code) {
+  await loadScript('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js');
+  const peer = new Peer();
+  const dial = () => {
+    if (conn && conn.open) return;
+    $('link').textContent = 'Oyuna qoşulur...';
+    conn = peer.connect('blokdunyasi-' + code, { reliable: true });
+    conn.on('open', () => { $('link').textContent = 'Oyuna qoşuldu ✔'; });
+    conn.on('close', () => { $('link').textContent = 'Əlaqə kəsildi, yenidən cəhd edilir...'; });
+  };
+  peer.on('open', () => { dial(); setInterval(dial, 5000); });
+  peer.on('disconnected', () => { if (!peer.destroyed) peer.reconnect(); });
+  peer.on('error', () => { $('link').textContent = 'Qoşulmadı. Kodu və oyunun açıq olduğunu yoxla.'; });
+}
+
+$('start').onclick = async () => {
+  const code = $('code').value.trim();
+  if (!/^\d{6}$/.test(code)) { $('state').textContent = 'Oyun telefonundakı 6 rəqəmli kodu yaz'; return; }
+  $('state').textContent = 'Kamera açılır...';
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: $('cam').value }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
+    await video.play();
+  } catch (e) { $('state').textContent = 'Kamera açılmadı. Kameraya icazə ver.'; return; }
+  sense = Number($('sense').value) || 1;
+  $('setup').style.display = 'none';
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+  connect(code).catch(() => { $('link').textContent = 'Əlaqə kitabxanası yüklənmədi'; });
+  $('state').textContent = 'Tanıma yüklənir...';
+  try {
+    const { FilesetResolver, PoseLandmarker, HandLandmarker } = await import(MP + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(MP + '/wasm');
+    const load = async (Kind, path, extra) => {
+      const make = delegate => Kind.createFromOptions(files, { baseOptions: { modelAssetPath: path, delegate }, runningMode: 'VIDEO', ...extra });
+      try { return await make('GPU'); } catch (e) { return await make('CPU'); }
+    };
+    const what = $('what').value;
+    // Aşağı hədlər: arxaya və ya yana dönəndə də izləməni itirməsin
+    const options = { numPoses: 1, minPoseDetectionConfidence: 0.35, minPosePresenceConfidence: 0.35, minTrackingConfidence: 0.35 };
+    if (what !== 'hands') {
+      const exact = $('model').value === 'full' ? MODEL.replace(/pose_landmarker_lite/g, 'pose_landmarker_full') : MODEL;
+      try { pose = await load(PoseLandmarker, exact, options); } catch (e) { pose = await load(PoseLandmarker, MODEL, options); }
+    }
+    if (what !== 'feet') hands = await load(HandLandmarker, HAND_MODEL, { numHands: 2, minHandDetectionConfidence: 0.4 });
+  } catch (e) { $('state').textContent = 'Tanıma yüklənmədi, səhifəni yenilə'; return; }
+  loop();
+};
+</script>
+</body>
+</html>
